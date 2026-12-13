@@ -6824,7 +6824,12 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateSharedHandle(d3d12_device_if
             iface, object, attributes, (int)access, debugstr_w(name), handle);
 
     attr.Length = sizeof(attr);
-    attr.SecurityDescriptor = (void *)attributes;
+    if (attributes)
+    {
+        attr.SecurityDescriptor = attributes->lpSecurityDescriptor;
+        if (attributes->bInheritHandle)
+            attr.Attributes |= OBJ_INHERIT;
+    }
     if (name)
     {
         DWORD session, len, name_len = wcslen(name);
@@ -6837,7 +6842,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateSharedHandle(d3d12_device_if
         name_str.Buffer = buffer;
 
         attr.ObjectName = &name_str;
-        attr.Attributes = OBJ_CASE_INSENSITIVE;
+        attr.Attributes |= OBJ_CASE_INSENSITIVE;
     }
 
     if (SUCCEEDED(ID3D12DeviceChild_QueryInterface(object, &IID_ID3D12Resource, (void**)&resource_iface)))

@@ -248,6 +248,7 @@ typedef struct _OBJECT_ATTRIBUTES {
     void *SecurityQualityOfService;
 } OBJECT_ATTRIBUTES;
 
+#define OBJ_INHERIT          0x00000002
 #define OBJ_CASE_INSENSITIVE 0x00000040
 
 /* undocumented D3D runtime data descriptors */
