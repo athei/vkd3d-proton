@@ -774,7 +774,7 @@ void test_clear_unordered_access_view_buffer(void)
         box.right = (uav_desc.Buffer.FirstElement + uav_desc.Buffer.NumElements) * format_size(uav_desc.Format) / sizeof(uint32_t);
         check_readback_data_uint(&rb, &box, tests[i].expected, tests[i].is_float ? 1 : 0);
         box.left = (uav_desc.Buffer.FirstElement + uav_desc.Buffer.NumElements) * format_size(uav_desc.Format) / sizeof(uint32_t);
-        box.right = BUFFER_SIZE / format_size(uav_desc.Format);
+        box.right = BUFFER_SIZE / sizeof(uint32_t);
         check_readback_data_uint(&rb, &box, clear_value[0], 0);
         release_resource_readback(&rb);
 
