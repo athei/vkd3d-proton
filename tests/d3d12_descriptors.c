@@ -6427,12 +6427,12 @@ void test_custom_border_color_srgb(void)
                     if (input_channel == 3 && ic != 3)
                     {
                         /* Reading A, which does not apply gamma, but border color payload did. */
-                        (&nv_swiz_expected.x)[ic] = encode_srgb((&nv_swiz_expected.x)[ic]);
+                        ((float *)&nv_swiz_expected)[ic] = encode_srgb(((float *)&nv_swiz_expected)[ic]);
                     }
                     else if (input_channel != 3 && ic == 3)
                     {
                         /* Reading RGB, which applies gamma, but border color payload did not ... */
-                        (&nv_swiz_expected.x)[ic] = decode_srgb((&nv_swiz_expected.x)[ic]);
+                        ((float *)&nv_swiz_expected)[ic] = decode_srgb(((float *)&nv_swiz_expected)[ic]);
                     }
                 }
             }
@@ -6444,7 +6444,7 @@ void test_custom_border_color_srgb(void)
             {
                 if (((i >> (oc * 2)) & 3) == ((i >> (2 * ic)) & 3))
                 {
-                    (&nv_swiz_expected.x)[oc] = (&nv_swiz_expected.x)[ic];
+                    ((float *)&nv_swiz_expected)[oc] = ((float *)&nv_swiz_expected)[ic];
                     break;
                 }
             }
