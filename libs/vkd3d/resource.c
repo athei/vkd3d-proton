@@ -4800,6 +4800,51 @@ fail:
     return hr;
 }
 
+/* Compressed formats can have sparse support without the driver being able to create every sparse image of them. */
+static bool d3d12_reserved_compressed_texture_requires_fallback(struct d3d12_device *device,
+        const struct vkd3d_format *format, const D3D12_RESOURCE_DESC1 *desc,
+        UINT num_castable_formats, const DXGI_FORMAT *castable_formats)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_image_create_info create_info;
+    VkPhysicalDeviceImageFormatInfo2 info;
+    VkSparseImageFormatProperties shape;
+    VkImageFormatProperties2 props;
+
+    /* Arrays with a mip tail are an error below tier 4, but have worked as committed resources
+     * where compressed formats had no sparse support. Tiled resources require the standard block shape. */
+    memset(&shape, 0, sizeof(shape));
+    shape.imageGranularity.width = format->block_byte_count == 8 ? 512 : 256;
+    shape.imageGranularity.height = 256;
+    shape.imageGranularity.depth = 1;
+
+    if (device->d3d12_caps.options.TiledResourcesTier < D3D12_TILED_RESOURCES_TIER_4 &&
+            desc->DepthOrArraySize > 1 && desc->MipLevels > 1 &&
+            vkd3d_sparse_image_may_have_mip_tail(desc, format, &shape))
+        return true;
+
+    if (!num_castable_formats ||
+            FAILED(d3d12_resource_validate_desc(desc, num_castable_formats, castable_formats, device)) ||
+            FAILED(vkd3d_get_image_create_info(device, NULL, desc, NULL,
+                    num_castable_formats, castable_formats, &create_info)) ||
+            !(create_info.image_info.flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT))
+        return false;
+
+    memset(&info, 0, sizeof(info));
+    info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+    info.format = create_info.image_info.format;
+    info.type = create_info.image_info.imageType;
+    info.tiling = create_info.image_info.tiling;
+    info.usage = create_info.image_info.usage;
+    info.flags = create_info.image_info.flags;
+
+    memset(&props, 0, sizeof(props));
+    props.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+
+    return VK_CALL(vkGetPhysicalDeviceImageFormatProperties2(device->vk_physical_device, &info, &props)) ==
+            VK_ERROR_FORMAT_NOT_SUPPORTED;
+}
+
 HRESULT d3d12_resource_create_reserved(struct d3d12_device *device,
         const D3D12_RESOURCE_DESC1 *desc, D3D12_RESOURCE_STATES initial_state,
         const D3D12_CLEAR_VALUE *optimized_clear_value,
@@ -4827,6 +4872,18 @@ HRESULT d3d12_resource_create_reserved(struct d3d12_device *device,
                   "Dimensions: width %u, height %u, level %u, layers %u. VRAM bloat expected.\n",
                     format->vk_format, desc->SampleDesc.Count,
                     (unsigned int)desc->Width, desc->Height,
+                    desc->MipLevels, desc->DepthOrArraySize);
+
+            return d3d12_resource_create_reserved_fallback(device, desc, initial_state,
+                    optimized_clear_value, num_castable_formats, castable_formats, resource);
+        }
+
+        if (vkd3d_format_is_compressed(format) && d3d12_reserved_compressed_texture_requires_fallback(
+                device, format, desc, num_castable_formats, castable_formats))
+        {
+            FIXME("No sparse image of vk_format %d with these castable formats or layers, falling back to committed "
+                  "resource. Dimensions: width %u, height %u, level %u, layers %u. VRAM bloat expected.\n",
+                    format->vk_format, (unsigned int)desc->Width, desc->Height,
                     desc->MipLevels, desc->DepthOrArraySize);
 
             return d3d12_resource_create_reserved_fallback(device, desc, initial_state,
