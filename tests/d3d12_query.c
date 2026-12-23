@@ -643,7 +643,7 @@ void test_resolve_query_data_in_active_query(void)
     HRESULT hr;
 
     /* In draws. */
-    static const uint64_t expected_results[] = {3, 1};
+    static const uint64_t expected_results[] = {3, 1, 4, 1};
 
     if (!init_test_context(&context, NULL))
         return;
@@ -686,6 +686,21 @@ void test_resolve_query_data_in_active_query(void)
     ID3D12GraphicsCommandList_ResolveQueryData(command_list, query_heap,
             D3D12_QUERY_TYPE_OCCLUSION, 0, 1, readback_buffer, 0);
 
+    /* Query 3 begins, ends and is resolved while query 2 is active. */
+    ID3D12GraphicsCommandList_BeginQuery(command_list, query_heap, D3D12_QUERY_TYPE_OCCLUSION, 2);
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_BeginQuery(command_list, query_heap, D3D12_QUERY_TYPE_OCCLUSION, 3);
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_EndQuery(command_list, query_heap, D3D12_QUERY_TYPE_OCCLUSION, 3);
+    ID3D12GraphicsCommandList_ResolveQueryData(command_list, query_heap,
+            D3D12_QUERY_TYPE_OCCLUSION, 3, 1, readback_buffer, 3 * sizeof(uint64_t));
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_CopyBufferRegion(command_list, dst_buffer, 0, src_buffer, 0, sizeof(uint64_t));
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_EndQuery(command_list, query_heap, D3D12_QUERY_TYPE_OCCLUSION, 2);
+    ID3D12GraphicsCommandList_ResolveQueryData(command_list, query_heap,
+            D3D12_QUERY_TYPE_OCCLUSION, 2, 1, readback_buffer, 2 * sizeof(uint64_t));
+
     get_buffer_readback_with_command_list(readback_buffer, DXGI_FORMAT_UNKNOWN, &rb, context.queue, command_list);
     for (i = 0; i < ARRAY_SIZE(expected_results); ++i)
     {
@@ -699,6 +714,150 @@ void test_resolve_query_data_in_active_query(void)
     ID3D12Resource_Release(readback_buffer);
     ID3D12Resource_Release(src_buffer);
     ID3D12Resource_Release(dst_buffer);
+    destroy_test_context(&context);
+}
+
+void test_overlapping_queries(void)
+{
+    ID3D12GraphicsCommandList *command_list;
+    D3D12_QUERY_HEAP_DESC heap_desc;
+    ID3D12Resource *readback_buffer;
+    ID3D12QueryHeap *query_heap;
+    struct resource_readback rb;
+    struct test_context context;
+    uint64_t result, pixels;
+    unsigned int i;
+    HRESULT hr;
+
+#define NESTED_QUERY_COUNT 256
+    if (!init_test_context(&context, NULL))
+        return;
+    command_list = context.list;
+    pixels = context.render_target_desc.Width * context.render_target_desc.Height;
+
+    heap_desc.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
+    heap_desc.Count = NESTED_QUERY_COUNT + 2;
+    heap_desc.NodeMask = 0;
+    hr = ID3D12Device_CreateQueryHeap(context.device, &heap_desc, &IID_ID3D12QueryHeap, (void **)&query_heap);
+    ok(SUCCEEDED(hr), "Failed to create query heap, hr %#x.\n", (int)hr);
+
+    readback_buffer = create_readback_buffer(context.device, heap_desc.Count * sizeof(uint64_t));
+
+    ID3D12GraphicsCommandList_OMSetRenderTargets(command_list, 1, &context.rtv, false, NULL);
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(command_list, context.root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(command_list, context.pipeline_state);
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(command_list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList_RSSetViewports(command_list, 1, &context.viewport);
+    ID3D12GraphicsCommandList_RSSetScissorRects(command_list, 1, &context.scissor_rect);
+
+    /* A counting query joins and leaves an active binary one. */
+    ID3D12GraphicsCommandList_BeginQuery(command_list, query_heap, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 0);
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_BeginQuery(command_list, query_heap, D3D12_QUERY_TYPE_OCCLUSION, 1);
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_EndQuery(command_list, query_heap, D3D12_QUERY_TYPE_OCCLUSION, 1);
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_EndQuery(command_list, query_heap, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 0);
+
+    /* Each query contains the ones after it, with a draw after each begin and
+     * before each end. */
+    for (i = 0; i < NESTED_QUERY_COUNT; ++i)
+    {
+        ID3D12GraphicsCommandList_BeginQuery(command_list, query_heap, D3D12_QUERY_TYPE_OCCLUSION, 2 + i);
+        ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    }
+    for (i = NESTED_QUERY_COUNT; i > 0; --i)
+    {
+        ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+        ID3D12GraphicsCommandList_EndQuery(command_list, query_heap, D3D12_QUERY_TYPE_OCCLUSION, 2 + i - 1);
+    }
+
+    ID3D12GraphicsCommandList_ResolveQueryData(command_list, query_heap,
+            D3D12_QUERY_TYPE_BINARY_OCCLUSION, 0, 1, readback_buffer, 0);
+    ID3D12GraphicsCommandList_ResolveQueryData(command_list, query_heap,
+            D3D12_QUERY_TYPE_OCCLUSION, 1, 1 + NESTED_QUERY_COUNT, readback_buffer, sizeof(uint64_t));
+
+    get_buffer_readback_with_command_list(readback_buffer, DXGI_FORMAT_UNKNOWN, &rb, context.queue, command_list);
+    result = get_readback_uint64(&rb, 0, 0);
+    ok(result == 1, "Got unexpected binary result %"PRIu64".\n", result);
+    result = get_readback_uint64(&rb, 1, 0);
+    ok(result == 2 * pixels, "Got %"PRIu64", expected %"PRIu64".\n", result, 2 * pixels);
+    for (i = 0; i < NESTED_QUERY_COUNT; ++i)
+    {
+        const uint64_t expected = 2 * (NESTED_QUERY_COUNT - i) * pixels;
+        result = get_readback_uint64(&rb, 2 + i, 0);
+        ok(result == expected, "Nested query %u: Got %"PRIu64", expected %"PRIu64".\n", i, result, expected);
+    }
+    release_resource_readback(&rb);
+#undef NESTED_QUERY_COUNT
+
+    ID3D12QueryHeap_Release(query_heap);
+    ID3D12Resource_Release(readback_buffer);
+    destroy_test_context(&context);
+}
+
+void test_rolling_overlapping_queries(void)
+{
+    ID3D12GraphicsCommandList *command_list;
+    D3D12_QUERY_HEAP_DESC heap_desc;
+    ID3D12Resource *readback_buffer;
+    ID3D12QueryHeap *query_heap;
+    struct resource_readback rb;
+    struct test_context context;
+    uint64_t result, pixels;
+    unsigned int i;
+    HRESULT hr;
+
+    /* Each draw sees another set of active queries. With one Vulkan query for
+     * each set, that is more than a pool of vkd3d-proton holds (4096). */
+#define ROLLING_QUERY_COUNT 2100
+    if (!init_test_context(&context, NULL))
+        return;
+    command_list = context.list;
+    pixels = context.render_target_desc.Width * context.render_target_desc.Height;
+
+    heap_desc.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
+    heap_desc.Count = ROLLING_QUERY_COUNT;
+    heap_desc.NodeMask = 0;
+    hr = ID3D12Device_CreateQueryHeap(context.device, &heap_desc, &IID_ID3D12QueryHeap, (void **)&query_heap);
+    ok(SUCCEEDED(hr), "Failed to create query heap, hr %#x.\n", (int)hr);
+
+    readback_buffer = create_readback_buffer(context.device, heap_desc.Count * sizeof(uint64_t));
+
+    ID3D12GraphicsCommandList_OMSetRenderTargets(command_list, 1, &context.rtv, false, NULL);
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(command_list, context.root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(command_list, context.pipeline_state);
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(command_list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList_RSSetViewports(command_list, 1, &context.viewport);
+    ID3D12GraphicsCommandList_RSSetScissorRects(command_list, 1, &context.scissor_rect);
+
+    ID3D12GraphicsCommandList_BeginQuery(command_list, query_heap, D3D12_QUERY_TYPE_OCCLUSION, 0);
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    for (i = 0; i < ROLLING_QUERY_COUNT - 1; ++i)
+    {
+        ID3D12GraphicsCommandList_BeginQuery(command_list, query_heap, D3D12_QUERY_TYPE_OCCLUSION, i + 1);
+        ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+        ID3D12GraphicsCommandList_EndQuery(command_list, query_heap, D3D12_QUERY_TYPE_OCCLUSION, i);
+        ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    }
+    ID3D12GraphicsCommandList_EndQuery(command_list, query_heap, D3D12_QUERY_TYPE_OCCLUSION, i);
+
+    ID3D12GraphicsCommandList_ResolveQueryData(command_list, query_heap,
+            D3D12_QUERY_TYPE_OCCLUSION, 0, ROLLING_QUERY_COUNT, readback_buffer, 0);
+
+    get_buffer_readback_with_command_list(readback_buffer, DXGI_FORMAT_UNKNOWN, &rb, context.queue, command_list);
+    for (i = 0; i < ROLLING_QUERY_COUNT; ++i)
+    {
+        const uint64_t expected = (i && i < ROLLING_QUERY_COUNT - 1 ? 3 : 2) * pixels;
+        result = get_readback_uint64(&rb, i, 0);
+        ok(result == expected, "Query %u: Got %"PRIu64", expected %"PRIu64".\n", i, result, expected);
+    }
+    release_resource_readback(&rb);
+#undef ROLLING_QUERY_COUNT
+
+    ID3D12QueryHeap_Release(query_heap);
+    ID3D12Resource_Release(readback_buffer);
     destroy_test_context(&context);
 }
 
@@ -770,7 +929,6 @@ void test_virtual_queries(void)
     ID3D12GraphicsCommandList_ClearDepthStencilView(command_list, ds[1].dsv_handle, D3D12_CLEAR_FLAG_DEPTH, 0.5f, 0, 0, NULL);
 
     ID3D12GraphicsCommandList_OMSetRenderTargets(command_list, 0, NULL, false, &ds[0].dsv_handle);
-    vkd3d_mute_validation_message("01922", "See vkd3d-proton issue 2381");
     ID3D12GraphicsCommandList_BeginQuery(command_list, query_heaps[0], D3D12_QUERY_TYPE_BINARY_OCCLUSION, 0);
     ID3D12GraphicsCommandList_BeginQuery(command_list, query_heaps[0], D3D12_QUERY_TYPE_BINARY_OCCLUSION, 1);
     ID3D12GraphicsCommandList_BeginQuery(command_list, query_heaps[0], D3D12_QUERY_TYPE_BINARY_OCCLUSION, 2);
@@ -794,7 +952,6 @@ void test_virtual_queries(void)
     ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
     ID3D12GraphicsCommandList_EndQuery(command_list, query_heaps[0], D3D12_QUERY_TYPE_BINARY_OCCLUSION, 3);
     ID3D12GraphicsCommandList_EndQuery(command_list, query_heaps[1], D3D12_QUERY_TYPE_OCCLUSION, 3);
-    vkd3d_unmute_validation_message("01922");
 
     ID3D12GraphicsCommandList_OMSetRenderTargets(command_list, 0, NULL, false, &ds[1].dsv_handle);
 

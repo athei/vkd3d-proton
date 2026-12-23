@@ -2987,6 +2987,17 @@ struct vkd3d_active_query
     uint64_t id;
 };
 
+/* A running Vulkan query, which all active D3D12 queries of its type share.
+ * There is one for occlusion queries and one for each stream of SO statistics
+ * queries. vk_pool is VK_NULL_HANDLE when none is running. */
+#define VKD3D_QUERY_SEGMENT_COUNT (1u + D3D12_SO_STREAM_COUNT)
+
+struct vkd3d_query_segment
+{
+    VkQueryPool vk_pool;
+    uint32_t vk_index;
+};
+
 enum vkd3d_query_range_flag
 {
     VKD3D_QUERY_RANGE_GPU_RESET = 0x1,
@@ -3547,6 +3558,8 @@ struct d3d12_command_list
     size_t active_queries_size;
     size_t active_queries_count;
     uint64_t next_active_query_id;
+
+    struct vkd3d_query_segment query_segments[VKD3D_QUERY_SEGMENT_COUNT];
 
     struct vkd3d_active_query *pending_queries;
     size_t pending_queries_size;

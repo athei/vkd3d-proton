@@ -3304,21 +3304,6 @@ static struct vkd3d_query_pool *d3d12_command_allocator_get_active_query_pool_fr
     return &allocator->active_query_pools[type_index];
 }
 
-static uint32_t d3d12_query_heap_type_to_type_index(D3D12_QUERY_HEAP_TYPE heap_type)
-{
-    switch (heap_type)
-    {
-        case D3D12_QUERY_HEAP_TYPE_OCCLUSION:
-            return VKD3D_QUERY_TYPE_INDEX_OCCLUSION;
-        case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS:
-            return VKD3D_QUERY_TYPE_INDEX_PIPELINE_STATISTICS;
-        case D3D12_QUERY_HEAP_TYPE_SO_STATISTICS:
-            return VKD3D_QUERY_TYPE_INDEX_TRANSFORM_FEEDBACK;
-        default:
-            return UINT32_MAX;
-    }
-}
-
 bool d3d12_command_allocator_allocate_query_from_type_index(
         struct d3d12_command_allocator *allocator,
         uint32_t type_index, VkQueryPool *query_pool, uint32_t *query_index)
@@ -3341,13 +3326,6 @@ bool d3d12_command_allocator_allocate_query_from_type_index(
     *query_pool = pool->vk_query_pool;
     *query_index = pool->next_index++;
     return true;
-}
-
-static bool d3d12_command_allocator_allocate_query_from_heap_type(struct d3d12_command_allocator *allocator,
-        D3D12_QUERY_HEAP_TYPE heap_type, VkQueryPool *query_pool, uint32_t *query_index)
-{
-    uint32_t type_index = d3d12_query_heap_type_to_type_index(heap_type);
-    return d3d12_command_allocator_allocate_query_from_type_index(allocator, type_index, query_pool, query_index);
 }
 
 static struct d3d12_command_allocator *d3d12_command_allocator_from_iface(ID3D12CommandAllocator *iface)
@@ -5013,55 +4991,90 @@ static bool d3d12_command_list_add_pending_query(struct d3d12_command_list *list
     return true;
 }
 
-static void d3d12_command_list_begin_active_query(struct d3d12_command_list *list,
-        struct vkd3d_active_query *query)
+static uint32_t vkd3d_query_segment_index_from_type(D3D12_QUERY_TYPE type)
 {
-    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
-    VkQueryControlFlags flags = d3d12_query_type_get_vk_flags(query->type);
+    return d3d12_query_type_is_indexed(type) ? 1 + type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 : 0;
+}
 
-    assert(query->state == VKD3D_ACTIVE_QUERY_RESET);
+/* D3D12 allows any number of active queries of a type, Vulkan only one per
+ * command buffer, or one per stream. Active D3D12 queries therefore share one
+ * Vulkan query, which is replaced when the set of active queries changes, and
+ * gathering adds up all Vulkan queries that a D3D12 query was active in. */
+static bool d3d12_command_list_begin_query_segment(struct d3d12_command_list *list, uint32_t segment_index)
+{
+    struct vkd3d_query_segment *segment = &list->query_segments[segment_index];
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    VkQueryControlFlags flags = 0;
+    unsigned int i;
+
+    assert(!segment->vk_pool);
+
+    if (!d3d12_command_allocator_allocate_query_from_type_index(list->allocator,
+            segment_index ? VKD3D_QUERY_TYPE_INDEX_TRANSFORM_FEEDBACK : VKD3D_QUERY_TYPE_INDEX_OCCLUSION,
+            &segment->vk_pool, &segment->vk_index))
+    {
+        d3d12_command_list_mark_as_invalid(list, "Failed to allocate virtual query.\n");
+        return false;
+    }
+
+    for (i = 0; i < list->active_queries_count; i++)
+    {
+        struct vkd3d_active_query *query = &list->active_queries[i];
+
+        if (vkd3d_query_segment_index_from_type(query->type) != segment_index)
+            continue;
+
+        if (query->state == VKD3D_ACTIVE_QUERY_ENDED && !d3d12_command_list_add_pending_query(list, query))
+            d3d12_command_list_mark_as_invalid(list, "Failed to add pending query.\n");
+
+        query->vk_pool = segment->vk_pool;
+        query->vk_index = segment->vk_index;
+        query->state = VKD3D_ACTIVE_QUERY_BEGUN;
+
+        /* Binary queries can use a precise result, but not the other way around. */
+        flags |= d3d12_query_type_get_vk_flags(query->type);
+    }
 
     d3d12_command_list_check_render_pass_validation(list, NULL, true);
 
-    if (d3d12_query_type_is_indexed(query->type))
+    if (segment_index)
     {
-        unsigned int stream = query->type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0;
-        VK_CALL(vkCmdBeginQueryIndexedEXT(list->cmd.vk_command_buffer, query->vk_pool, query->vk_index, flags, stream));
+        VK_CALL(vkCmdBeginQueryIndexedEXT(list->cmd.vk_command_buffer,
+                segment->vk_pool, segment->vk_index, flags, segment_index - 1));
     }
     else
-        VK_CALL(vkCmdBeginQuery(list->cmd.vk_command_buffer, query->vk_pool, query->vk_index, flags));
+        VK_CALL(vkCmdBeginQuery(list->cmd.vk_command_buffer, segment->vk_pool, segment->vk_index, flags));
 
-    query->state = VKD3D_ACTIVE_QUERY_BEGUN;
+    return true;
 }
 
-static void d3d12_command_list_end_active_query(struct d3d12_command_list *list,
-        struct vkd3d_active_query *query)
+static void d3d12_command_list_end_query_segment(struct d3d12_command_list *list, uint32_t segment_index)
 {
+    struct vkd3d_query_segment *segment = &list->query_segments[segment_index];
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
-    assert(query->state == VKD3D_ACTIVE_QUERY_BEGUN);
+    unsigned int i;
 
-    if (d3d12_query_type_is_indexed(query->type))
+    if (!segment->vk_pool)
+        return;
+
+    if (segment_index)
     {
-        unsigned int stream = query->type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0;
-        VK_CALL(vkCmdEndQueryIndexedEXT(list->cmd.vk_command_buffer, query->vk_pool, query->vk_index, stream));
+        VK_CALL(vkCmdEndQueryIndexedEXT(list->cmd.vk_command_buffer,
+                segment->vk_pool, segment->vk_index, segment_index - 1));
     }
     else
-        VK_CALL(vkCmdEndQuery(list->cmd.vk_command_buffer, query->vk_pool, query->vk_index));
+        VK_CALL(vkCmdEndQuery(list->cmd.vk_command_buffer, segment->vk_pool, segment->vk_index));
 
-    query->state = VKD3D_ACTIVE_QUERY_ENDED;
-}
+    for (i = 0; i < list->active_queries_count; i++)
+    {
+        struct vkd3d_active_query *query = &list->active_queries[i];
 
-static void d3d12_command_list_reset_active_query(struct d3d12_command_list *list,
-        struct vkd3d_active_query *query)
-{
-    if (!d3d12_command_list_add_pending_query(list, query))
-        return;
+        if (query->state == VKD3D_ACTIVE_QUERY_BEGUN &&
+                vkd3d_query_segment_index_from_type(query->type) == segment_index)
+            query->state = VKD3D_ACTIVE_QUERY_ENDED;
+    }
 
-    if (!d3d12_command_allocator_allocate_query_from_heap_type(list->allocator,
-            query->heap->desc.Type, &query->vk_pool, &query->vk_index))
-        return;
-
-    query->state = VKD3D_ACTIVE_QUERY_RESET;
+    segment->vk_pool = VK_NULL_HANDLE;
 }
 
 static bool d3d12_command_list_enable_query(struct d3d12_command_list *list,
@@ -5076,24 +5089,21 @@ static bool d3d12_command_list_enable_query(struct d3d12_command_list *list,
         return false;
     }
 
+    /* The next draw begins a Vulkan query for it. */
     query = &list->active_queries[list->active_queries_count++];
+    memset(query, 0, sizeof(*query));
     query->heap = heap;
     query->index = index;
     query->type = type;
     query->state = VKD3D_ACTIVE_QUERY_RESET;
-    query->resolve_index = 0;
     query->id = list->next_active_query_id++;
-
-    if (!d3d12_command_allocator_allocate_query_from_heap_type(list->allocator,
-            heap->desc.Type, &query->vk_pool, &query->vk_index))
-        return false;
-
     return true;
 }
 
 static bool d3d12_command_list_disable_query(struct d3d12_command_list *list,
         struct d3d12_query_heap *heap, uint32_t index)
 {
+    uint32_t segment_index;
     unsigned int i;
 
     for (i = 0; i < list->active_queries_count; i++)
@@ -5102,13 +5112,20 @@ static bool d3d12_command_list_disable_query(struct d3d12_command_list *list,
 
         if (query->heap == heap && query->index == index)
         {
+            segment_index = vkd3d_query_segment_index_from_type(query->type);
+
+            /* Without a draw, an empty Vulkan query provides the result. */
+            if (query->state == VKD3D_ACTIVE_QUERY_RESET)
+            {
+                d3d12_command_list_end_query_segment(list, segment_index);
+                if (!d3d12_command_list_begin_query_segment(list, segment_index))
+                    return false;
+            }
+            if (query->state == VKD3D_ACTIVE_QUERY_BEGUN)
+                d3d12_command_list_end_query_segment(list, segment_index);
+
             if (!d3d12_command_list_add_pending_query(list, query))
                 return false;
-
-            if (query->state == VKD3D_ACTIVE_QUERY_RESET)
-                d3d12_command_list_begin_active_query(list, query);
-            if (query->state == VKD3D_ACTIVE_QUERY_BEGUN)
-                d3d12_command_list_end_active_query(list, query);
 
             *query = list->active_queries[--list->active_queries_count];
             return true;
@@ -5121,19 +5138,23 @@ static bool d3d12_command_list_disable_query(struct d3d12_command_list *list,
 
 static void d3d12_command_list_handle_active_queries(struct d3d12_command_list *list, bool end)
 {
+    uint32_t segment_mask = 0;
     unsigned int i;
 
     for (i = 0; i < list->active_queries_count; i++)
     {
-        struct vkd3d_active_query *query = &list->active_queries[i];
+        const struct vkd3d_active_query *query = &list->active_queries[i];
 
-        if (query->state == VKD3D_ACTIVE_QUERY_ENDED && !end)
-            d3d12_command_list_reset_active_query(list, query);
+        if (end || query->state != VKD3D_ACTIVE_QUERY_BEGUN)
+            segment_mask |= 1u << vkd3d_query_segment_index_from_type(query->type);
+    }
 
-        if (query->state == VKD3D_ACTIVE_QUERY_RESET)
-            d3d12_command_list_begin_active_query(list, query);
-        if (query->state == VKD3D_ACTIVE_QUERY_BEGUN && end)
-            d3d12_command_list_end_active_query(list, query);
+    while (segment_mask)
+    {
+        i = vkd3d_bitmask_iter32(&segment_mask);
+        d3d12_command_list_end_query_segment(list, i);
+        if (!end)
+            d3d12_command_list_begin_query_segment(list, i);
     }
 }
 
@@ -5290,6 +5311,7 @@ static bool d3d12_command_list_gather_pending_queries(struct d3d12_command_list 
     {
         struct query_entry *entry;
         unsigned int dispatch_id;
+        unsigned int first_query;
     };
     
     struct query_entry *dst_queries = NULL;
@@ -5348,6 +5370,14 @@ static bool d3d12_command_list_gather_pending_queries(struct d3d12_command_list 
             d->virtual_query_count++;
             d->min_index = min(d->min_index, q->index);
             d->max_index = max(d->max_index, q->index);
+        }
+
+        /* Queries that were active at the same time share a Vulkan query,
+         * and sorting has put them next to each other. Resolve it once. */
+        if (r && r->query_pool == q->vk_pool && r->first_query + r->query_count == q->vk_index + 1)
+        {
+            q->resolve_index = resolve_index - 1;
+            continue;
         }
 
         /* Prepare one resolve entry per Vulkan query range */
@@ -5435,6 +5465,7 @@ static bool d3d12_command_list_gather_pending_queries(struct d3d12_command_list 
                 e->entry->src_index = q->resolve_index;
                 e->entry->next = ~0u;
                 e->dispatch_id = dispatch_id;
+                e->first_query = j;
             }
         }
 
@@ -5445,7 +5476,7 @@ static bool d3d12_command_list_gather_pending_queries(struct d3d12_command_list 
             struct query_map *e = &query_map[q->index - d->min_index];
 
             /* Skip entries that we already added in the first pass */
-            if (e->entry->src_index == q->resolve_index)
+            if (e->first_query == j)
                 continue;
 
             e->entry->next = k;
@@ -7235,6 +7266,7 @@ static void d3d12_command_list_reset_internal_state(struct d3d12_command_list *l
     list->query_ranges.count = 0;
     list->active_queries_count = 0;
     list->next_active_query_id = 0;
+    memset(list->query_segments, 0, sizeof(list->query_segments));
     list->pending_queries_count = 0;
     list->has_ungathered_queries = false;
     list->dsv_resource_tracking_count = 0;

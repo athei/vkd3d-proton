@@ -293,6 +293,141 @@ static void test_vertex_shader_stream_output(bool use_dxil)
     destroy_test_context(&context);
 }
 
+void test_overlapping_stream_output_queries(void)
+{
+    ID3D12Resource *upload_buffer, *so_buffer, *dst_buffer, *readback_buffer;
+    const D3D12_QUERY_DATA_SO_STATISTICS *so_statistics;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_desc;
+    ID3D12GraphicsCommandList *command_list;
+    D3D12_STREAM_OUTPUT_BUFFER_VIEW sobv;
+    D3D12_QUERY_HEAP_DESC heap_desc;
+    struct test_context_desc desc;
+    ID3D12QueryHeap *query_heap;
+    struct resource_readback rb;
+    struct test_context context;
+    unsigned int i;
+    HRESULT hr;
+
+    static const D3D12_SO_DECLARATION_ENTRY so_declaration[] =
+    {
+        {0, "SV_Position", 0, 0, 4, 0},
+    };
+    static const unsigned int expected_primitives[] = {3, 1, 3, 0, 0, 1};
+    unsigned int strides[] = {16};
+
+    memset(&desc, 0, sizeof(desc));
+    desc.root_signature_flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT;
+    desc.no_pipeline = true;
+    if (!init_test_context(&context, &desc))
+        return;
+    command_list = context.list;
+
+    init_pipeline_state_desc(&pso_desc, context.root_signature, 0, NULL, NULL, NULL);
+    pso_desc.StreamOutput.NumEntries = ARRAY_SIZE(so_declaration);
+    pso_desc.StreamOutput.pSODeclaration = so_declaration;
+    pso_desc.StreamOutput.pBufferStrides = strides;
+    pso_desc.StreamOutput.NumStrides = ARRAY_SIZE(strides);
+    pso_desc.StreamOutput.RasterizedStream = D3D12_SO_NO_RASTERIZED_STREAM;
+    hr = ID3D12Device_CreateGraphicsPipelineState(context.device, &pso_desc,
+            &IID_ID3D12PipelineState, (void **)&context.pipeline_state);
+    if (hr == E_NOTIMPL)
+    {
+        skip("Stream output is not supported.\n");
+        destroy_test_context(&context);
+        return;
+    }
+    ok(hr == S_OK, "Failed to create graphics pipeline state, hr %#x.\n", (int)hr);
+
+    heap_desc.Type = D3D12_QUERY_HEAP_TYPE_SO_STATISTICS;
+    heap_desc.Count = ARRAY_SIZE(expected_primitives);
+    heap_desc.NodeMask = 0;
+    hr = ID3D12Device_CreateQueryHeap(context.device, &heap_desc, &IID_ID3D12QueryHeap, (void **)&query_heap);
+    ok(hr == S_OK, "Failed to create query heap, hr %#x.\n", (int)hr);
+
+    readback_buffer = create_readback_buffer(context.device, heap_desc.Count * sizeof(*so_statistics));
+    upload_buffer = create_upload_buffer(context.device, sizeof(uint32_t), NULL);
+    so_buffer = create_default_buffer(context.device, 1024 + 32,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    dst_buffer = create_default_buffer(context.device, sizeof(uint32_t),
+            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    sobv.BufferLocation = ID3D12Resource_GetGPUVirtualAddress(so_buffer);
+    sobv.SizeInBytes = 1024;
+    sobv.BufferFilledSizeLocation = sobv.BufferLocation + sobv.SizeInBytes;
+
+    ID3D12GraphicsCommandList_CopyBufferRegion(command_list, so_buffer, sobv.SizeInBytes,
+            upload_buffer, 0, sizeof(uint32_t));
+    transition_resource_state(command_list, so_buffer,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_STREAM_OUT);
+
+    ID3D12GraphicsCommandList_RSSetScissorRects(command_list, 1, &context.scissor_rect);
+    ID3D12GraphicsCommandList_RSSetViewports(command_list, 1, &context.viewport);
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(command_list, context.root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(command_list, context.pipeline_state);
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(command_list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList_SOSetTargets(command_list, 0, 1, &sobv);
+
+    ID3D12GraphicsCommandList_BeginQuery(command_list, query_heap, D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0, 0);
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_BeginQuery(command_list, query_heap, D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0, 1);
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_EndQuery(command_list, query_heap, D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0, 1);
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_EndQuery(command_list, query_heap, D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0, 0);
+
+    ID3D12GraphicsCommandList_ResolveQueryData(command_list, query_heap,
+            D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0, 0, 2, readback_buffer, 0);
+
+    /* Queries of two streams are active together, and one is resolved while the
+     * other stays active. The copies end the render pass, which a resolve waits
+     * for. No shader here writes to stream 1. */
+    ID3D12GraphicsCommandList_BeginQuery(command_list, query_heap, D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0, 2);
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_CopyBufferRegion(command_list, dst_buffer, 0, upload_buffer, 0, sizeof(uint32_t));
+    ID3D12GraphicsCommandList_BeginQuery(command_list, query_heap, D3D12_QUERY_TYPE_SO_STATISTICS_STREAM1, 3);
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_EndQuery(command_list, query_heap, D3D12_QUERY_TYPE_SO_STATISTICS_STREAM1, 3);
+    ID3D12GraphicsCommandList_ResolveQueryData(command_list, query_heap,
+            D3D12_QUERY_TYPE_SO_STATISTICS_STREAM1, 3, 1, readback_buffer, 3 * sizeof(*so_statistics));
+    ID3D12GraphicsCommandList_CopyBufferRegion(command_list, dst_buffer, 0, upload_buffer, 0, sizeof(uint32_t));
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_EndQuery(command_list, query_heap, D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0, 2);
+    ID3D12GraphicsCommandList_ResolveQueryData(command_list, query_heap,
+            D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0, 2, 1, readback_buffer, 2 * sizeof(*so_statistics));
+
+    ID3D12GraphicsCommandList_BeginQuery(command_list, query_heap, D3D12_QUERY_TYPE_SO_STATISTICS_STREAM1, 4);
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_BeginQuery(command_list, query_heap, D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0, 5);
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_EndQuery(command_list, query_heap, D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0, 5);
+    ID3D12GraphicsCommandList_ResolveQueryData(command_list, query_heap,
+            D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0, 5, 1, readback_buffer, 5 * sizeof(*so_statistics));
+    ID3D12GraphicsCommandList_CopyBufferRegion(command_list, dst_buffer, 0, upload_buffer, 0, sizeof(uint32_t));
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_EndQuery(command_list, query_heap, D3D12_QUERY_TYPE_SO_STATISTICS_STREAM1, 4);
+    ID3D12GraphicsCommandList_ResolveQueryData(command_list, query_heap,
+            D3D12_QUERY_TYPE_SO_STATISTICS_STREAM1, 4, 1, readback_buffer, 4 * sizeof(*so_statistics));
+
+    get_buffer_readback_with_command_list(readback_buffer, DXGI_FORMAT_UNKNOWN, &rb, context.queue, command_list);
+    so_statistics = get_readback_data(&rb, 0, 0, 0, sizeof(*so_statistics));
+    for (i = 0; i < ARRAY_SIZE(expected_primitives); ++i)
+    {
+        ok(so_statistics[i].NumPrimitivesWritten == expected_primitives[i],
+                "Query %u: Got %"PRIu64" primitives written, expected %u.\n",
+                i, so_statistics[i].NumPrimitivesWritten, expected_primitives[i]);
+        ok(so_statistics[i].PrimitivesStorageNeeded == expected_primitives[i],
+                "Query %u: Got %"PRIu64" primitives storage needed, expected %u.\n",
+                i, so_statistics[i].PrimitivesStorageNeeded, expected_primitives[i]);
+    }
+    release_resource_readback(&rb);
+
+    ID3D12QueryHeap_Release(query_heap);
+    ID3D12Resource_Release(readback_buffer);
+    ID3D12Resource_Release(upload_buffer);
+    ID3D12Resource_Release(so_buffer);
+    ID3D12Resource_Release(dst_buffer);
+    destroy_test_context(&context);
+}
+
 void test_index_buffer_edge_case_stream_output(void)
 {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_desc;
