@@ -2983,6 +2983,8 @@ struct vkd3d_active_query
     uint32_t vk_index;
     enum vkd3d_active_query_state state;
     uint32_t resolve_index;
+    /* Unique for each BeginQuery of a command list. */
+    uint64_t id;
 };
 
 enum vkd3d_query_range_flag
@@ -3544,10 +3546,12 @@ struct d3d12_command_list
     struct vkd3d_active_query *active_queries;
     size_t active_queries_size;
     size_t active_queries_count;
+    uint64_t next_active_query_id;
 
     struct vkd3d_active_query *pending_queries;
     size_t pending_queries_size;
     size_t pending_queries_count;
+    bool has_ungathered_queries;
 
     const struct vkd3d_descriptor_metadata_view *cbv_srv_uav_descriptors_view;
 

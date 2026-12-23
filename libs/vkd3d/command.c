@@ -5009,6 +5009,7 @@ static bool d3d12_command_list_add_pending_query(struct d3d12_command_list *list
     }
 
     list->pending_queries[list->pending_queries_count++] = *query;
+    list->has_ungathered_queries = true;
     return true;
 }
 
@@ -5081,6 +5082,7 @@ static bool d3d12_command_list_enable_query(struct d3d12_command_list *list,
     query->type = type;
     query->state = VKD3D_ACTIVE_QUERY_RESET;
     query->resolve_index = 0;
+    query->id = list->next_active_query_id++;
 
     if (!d3d12_command_allocator_allocate_query_from_heap_type(list->allocator,
             heap->desc.Type, &query->vk_pool, &query->vk_index))
@@ -5133,6 +5135,17 @@ static void d3d12_command_list_handle_active_queries(struct d3d12_command_list *
         if (query->state == VKD3D_ACTIVE_QUERY_BEGUN && end)
             d3d12_command_list_end_active_query(list, query);
     }
+}
+
+static bool d3d12_command_list_is_query_active(const struct d3d12_command_list *list, uint64_t id)
+{
+    unsigned int i;
+
+    for (i = 0; i < list->active_queries_count; i++)
+        if (list->active_queries[i].id == id)
+            return true;
+
+    return false;
 }
 
 int vkd3d_compare_pending_query(const void* query_a, const void* query_b)
@@ -5284,7 +5297,7 @@ static bool d3d12_command_list_gather_pending_queries(struct d3d12_command_list 
     struct query_map *query_map = NULL;
     size_t query_map_size = 0;
 
-    if (!list->pending_queries_count)
+    if (!list->has_ungathered_queries)
         return true;
 
     d3d12_command_list_check_end_of_command_list_cleanup(list);
@@ -5506,9 +5519,21 @@ static bool d3d12_command_list_gather_pending_queries(struct d3d12_command_list 
     vk_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
     vk_barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
 
+    /* Gathering overwrites the result in the query heap, so the next one has to
+     * include what a query that is still active has counted so far. */
+    for (i = 0, j = 0; i < list->pending_queries_count; i++)
+        if (d3d12_command_list_is_query_active(list, list->pending_queries[i].id))
+            list->pending_queries[j++] = list->pending_queries[i];
+
+    list->pending_queries_count = j;
+
+    /* The next gather writes their results again. */
+    if (list->pending_queries_count)
+        vk_barrier.dstAccessMask |= VK_ACCESS_2_SHADER_WRITE_BIT;
+
     VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
 
-    list->pending_queries_count = 0;
+    list->has_ungathered_queries = false;
     result = true;
 
     d3d12_command_list_invalidate_current_pipeline(list, true);
@@ -7209,7 +7234,9 @@ static void d3d12_command_list_reset_internal_state(struct d3d12_command_list *l
     list->init_transitions_count = 0;
     list->query_ranges.count = 0;
     list->active_queries_count = 0;
+    list->next_active_query_id = 0;
     list->pending_queries_count = 0;
+    list->has_ungathered_queries = false;
     list->dsv_resource_tracking_count = 0;
     list->deferred_clear_count = 0;
     list->deferred_discard_count = 0;

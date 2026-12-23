@@ -630,6 +630,78 @@ void test_resolve_query_data_in_reordered_command_list(void)
     destroy_test_context(&context);
 }
 
+void test_resolve_query_data_in_active_query(void)
+{
+    ID3D12Resource *readback_buffer, *src_buffer, *dst_buffer;
+    ID3D12GraphicsCommandList *command_list;
+    D3D12_QUERY_HEAP_DESC heap_desc;
+    ID3D12QueryHeap *query_heap;
+    struct resource_readback rb;
+    struct test_context context;
+    uint64_t result, pixels;
+    unsigned int i;
+    HRESULT hr;
+
+    /* In draws. */
+    static const uint64_t expected_results[] = {3, 1};
+
+    if (!init_test_context(&context, NULL))
+        return;
+    command_list = context.list;
+    pixels = context.render_target_desc.Width * context.render_target_desc.Height;
+
+    heap_desc.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
+    heap_desc.Count = ARRAY_SIZE(expected_results);
+    heap_desc.NodeMask = 0;
+    hr = ID3D12Device_CreateQueryHeap(context.device, &heap_desc, &IID_ID3D12QueryHeap, (void **)&query_heap);
+    ok(SUCCEEDED(hr), "Failed to create query heap, hr %#x.\n", (int)hr);
+
+    readback_buffer = create_readback_buffer(context.device, sizeof(expected_results));
+    src_buffer = create_upload_buffer(context.device, sizeof(uint64_t), NULL);
+    dst_buffer = create_default_buffer(context.device, sizeof(uint64_t),
+            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+
+    ID3D12GraphicsCommandList_OMSetRenderTargets(command_list, 1, &context.rtv, false, NULL);
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(command_list, context.root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(command_list, context.pipeline_state);
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(command_list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList_RSSetViewports(command_list, 1, &context.viewport);
+    ID3D12GraphicsCommandList_RSSetScissorRects(command_list, 1, &context.scissor_rect);
+
+    ID3D12GraphicsCommandList_BeginQuery(command_list, query_heap, D3D12_QUERY_TYPE_OCCLUSION, 1);
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_EndQuery(command_list, query_heap, D3D12_QUERY_TYPE_OCCLUSION, 1);
+
+    /* The copies end the render pass. Query 1 is resolved while query 0 is
+     * active in its second render pass of three. */
+    ID3D12GraphicsCommandList_BeginQuery(command_list, query_heap, D3D12_QUERY_TYPE_OCCLUSION, 0);
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_CopyBufferRegion(command_list, dst_buffer, 0, src_buffer, 0, sizeof(uint64_t));
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_ResolveQueryData(command_list, query_heap,
+            D3D12_QUERY_TYPE_OCCLUSION, 1, 1, readback_buffer, 1 * sizeof(uint64_t));
+    ID3D12GraphicsCommandList_CopyBufferRegion(command_list, dst_buffer, 0, src_buffer, 0, sizeof(uint64_t));
+    ID3D12GraphicsCommandList_DrawInstanced(command_list, 3, 1, 0, 0);
+    ID3D12GraphicsCommandList_EndQuery(command_list, query_heap, D3D12_QUERY_TYPE_OCCLUSION, 0);
+    ID3D12GraphicsCommandList_ResolveQueryData(command_list, query_heap,
+            D3D12_QUERY_TYPE_OCCLUSION, 0, 1, readback_buffer, 0);
+
+    get_buffer_readback_with_command_list(readback_buffer, DXGI_FORMAT_UNKNOWN, &rb, context.queue, command_list);
+    for (i = 0; i < ARRAY_SIZE(expected_results); ++i)
+    {
+        result = get_readback_uint64(&rb, i, 0);
+        ok(result == expected_results[i] * pixels, "Query %u: Got %"PRIu64", expected %"PRIu64".\n",
+                i, result, expected_results[i] * pixels);
+    }
+    release_resource_readback(&rb);
+
+    ID3D12QueryHeap_Release(query_heap);
+    ID3D12Resource_Release(readback_buffer);
+    ID3D12Resource_Release(src_buffer);
+    ID3D12Resource_Release(dst_buffer);
+    destroy_test_context(&context);
+}
+
 void test_virtual_queries(void)
 {
     struct test_context_desc desc;
