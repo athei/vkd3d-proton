@@ -2102,10 +2102,12 @@ static void d3d12_resource_get_tiling(struct d3d12_device *device, struct d3d12_
             { 16, 16, 16, 16 },
         };
 
+        /* The byte count of a compressed format is 1, that of its blocks is separate. */
+        const unsigned int byte_count = format->byte_count * format->block_byte_count;
         const struct standard_sizes *sizes = NULL;
 
         for (i = 0; i < ARRAY_SIZE(size_table) && !sizes; i++)
-            if (size_table[i].byte_count == format->byte_count && desc->SampleDesc.Count == size_table[i].samples)
+            if (size_table[i].byte_count == byte_count && desc->SampleDesc.Count == size_table[i].samples)
                 sizes = &size_table[i];
 
         /* Just have to hallucinate something reasonable. Pretend every LOD is standard layout.
@@ -2123,7 +2125,7 @@ static void d3d12_resource_get_tiling(struct d3d12_device *device, struct d3d12_
         }
         else
         {
-            WARN("Unrecognized byte_size %u, samples %u pair.\n", format->byte_count, desc->SampleDesc.Count);
+            WARN("Unrecognized byte_size %u, samples %u pair.\n", byte_count, desc->SampleDesc.Count);
             /* Just hallucinate something so we don't crash. */
             block_extent.width = 256;
             block_extent.height = 256;

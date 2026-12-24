@@ -11941,7 +11941,12 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTiles(d3d12_command_list_if
         for (i = 0; i < region_size->NumTiles; i++)
         {
             unsigned int tile_index = vkd3d_get_tile_index_from_region(&tiled_res->sparse, region_coord, region_size, i);
-            const struct d3d12_sparse_image_region *region = &tiled_res->sparse.tiles[tile_index].image;
+            const struct d3d12_sparse_image_region *region;
+
+            if (tile_index == VKD3D_INVALID_TILE_INDEX)
+                continue;
+
+            region = &tiled_res->sparse.tiles[tile_index].image;
 
             buffer_image_copy.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2;
             buffer_image_copy.pNext = NULL;
