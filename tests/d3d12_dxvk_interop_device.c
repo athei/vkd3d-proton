@@ -165,6 +165,137 @@ void test_vkd3d_dxvk_cmdbuf_interop(void)
     destroy_test_context(&context);
 }
 
+struct queue_lock_thread_data
+{
+    ID3D12DXVKInteropDevice *interop_device;
+    ID3D12CommandQueue *queue;
+    HANDLE start_event;
+    HANDLE done_event;
+    bool stop;
+};
+
+static void queue_lock_thread_main(void *userdata)
+{
+    struct queue_lock_thread_data *data = userdata;
+
+    for (;;)
+    {
+        wait_event(data->start_event, INFINITE);
+        if (data->stop)
+            return;
+        ID3D12DXVKInteropDevice_LockCommandQueue(data->interop_device, data->queue);
+        ID3D12DXVKInteropDevice_UnlockCommandQueue(data->interop_device, data->queue);
+        signal_event(data->done_event);
+    }
+}
+
+/* A thread that missed its wakeup gets another chance with every submission. */
+static bool wake_queue_lock_thread(struct queue_lock_thread_data *data, ID3D12Fence *fence, UINT64 *value)
+{
+    unsigned int i;
+
+    for (i = 0; i < 300; i++)
+    {
+        queue_signal(data->queue, fence, ++*value);
+        if (wait_event(data->done_event, 10) == WAIT_OBJECT_0)
+            return true;
+    }
+
+    return false;
+}
+
+void test_vkd3d_queue_lock_multithread(void)
+{
+    static const unsigned int thread_counts[] = { 2, 4, 8 };
+    struct queue_lock_thread_data *thread_data;
+    ID3D12DXVKInteropDevice *interop_device;
+    unsigned int i, j, round, blocked;
+    ID3D12CommandQueue *queue;
+    unsigned int refcount;
+    ID3D12Device *device;
+    ID3D12Fence *fence;
+    HANDLE threads[8];
+    bool stuck = false;
+    UINT64 value = 0;
+    HRESULT hr;
+
+    if (!(device = create_device()))
+    {
+        skip("Failed to create device.\n");
+        return;
+    }
+
+    if (FAILED(ID3D12Device_QueryInterface(device, &IID_ID3D12DXVKInteropDevice, (void **)&interop_device)))
+    {
+        skip("ID3D12DXVKInteropDevice not implemented.\n");
+        ID3D12Device_Release(device);
+        return;
+    }
+
+    queue = create_command_queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL);
+    hr = ID3D12Device_CreateFence(device, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence);
+    ok(hr == S_OK, "Failed to create fence, hr %#x.\n", (int)hr);
+
+    thread_data = calloc(ARRAY_SIZE(threads), sizeof(*thread_data));
+    for (i = 0; i < ARRAY_SIZE(threads); i++)
+    {
+        thread_data[i].interop_device = interop_device;
+        thread_data[i].queue = queue;
+        thread_data[i].start_event = create_event();
+        thread_data[i].done_event = create_event();
+        threads[i] = create_thread(queue_lock_thread_main, &thread_data[i]);
+        ok(threads[i], "Failed to create thread.\n");
+    }
+
+    for (i = 0; i < ARRAY_SIZE(thread_counts); i++)
+    {
+        vkd3d_test_set_context("%u threads", thread_counts[i]);
+        blocked = 0;
+
+        /* A lock waits for the submission thread to reach it. Nothing else is submitted,
+         * so a thread that misses its wakeup stays blocked. */
+        for (round = 0; round < 2000 && !blocked; round++)
+        {
+            for (j = 0; j < thread_counts[i]; j++)
+                signal_event(thread_data[j].start_event);
+
+            for (j = 0; j < thread_counts[i] && !stuck; j++)
+            {
+                if (wait_event(thread_data[j].done_event, 2000) == WAIT_OBJECT_0)
+                    continue;
+                blocked++;
+                stuck = !wake_queue_lock_thread(&thread_data[j], fence, &value);
+            }
+        }
+
+        ok(!blocked, "Round %u: %u threads did not lock the queue.\n", round, blocked);
+
+        /* The thread still uses the queue and its data, so nothing can be released or freed. */
+        if (stuck)
+        {
+            vkd3d_test_set_context(NULL);
+            return;
+        }
+    }
+    vkd3d_test_set_context(NULL);
+
+    for (i = 0; i < ARRAY_SIZE(threads); i++)
+    {
+        thread_data[i].stop = true;
+        signal_event(thread_data[i].start_event);
+        ok(join_thread(threads[i]), "Failed to join thread.\n");
+        destroy_event(thread_data[i].start_event);
+        destroy_event(thread_data[i].done_event);
+    }
+    free(thread_data);
+
+    ID3D12Fence_Release(fence);
+    ID3D12CommandQueue_Release(queue);
+    ID3D12DXVKInteropDevice_Release(interop_device);
+    refcount = ID3D12Device_Release(device);
+    ok(!refcount, "ID3D12Device has %u references left.\n", refcount);
+}
+
 void test_vkd3d_out_of_band_interop(void)
 {
     /* Just verify that it doesn't explode. */

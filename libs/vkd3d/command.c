@@ -23652,6 +23652,7 @@ VKD3D_METHODENTRY_NONSTATIC(ULONG) d3d12_command_queue_Release(ID3D12CommandQueu
         pthread_join(command_queue->submission_thread, NULL);
         pthread_mutex_destroy(&command_queue->queue_lock);
         pthread_cond_destroy(&command_queue->queue_cond);
+        pthread_cond_destroy(&command_queue->drain_cond);
 
         vkd3d_fence_worker_stop(&command_queue->fence_worker, device);
 
@@ -26572,7 +26573,7 @@ static void d3d12_command_queue_acquire_serialized(struct d3d12_command_queue *q
     d3d12_command_queue_add_submission_locked(queue, &sub);
 
     while (current_drain > queue->queue_drain_count)
-        pthread_cond_wait(&queue->queue_cond, &queue->queue_lock);
+        pthread_cond_wait(&queue->drain_cond, &queue->queue_lock);
 }
 
 static void d3d12_command_queue_release_serialized(struct d3d12_command_queue *queue)
@@ -26742,7 +26743,7 @@ static void *d3d12_command_queue_submission_worker_main(void *userdata)
 
             pthread_mutex_lock(&queue->queue_lock);
             queue->queue_drain_count++;
-            pthread_cond_signal(&queue->queue_cond);
+            pthread_cond_broadcast(&queue->drain_cond);
             pthread_mutex_unlock(&queue->queue_lock);
             break;
 
@@ -26815,6 +26816,13 @@ static HRESULT d3d12_command_queue_init(struct d3d12_command_queue *queue,
         goto fail_pthread_cond;
     }
 
+    if ((rc = pthread_cond_init(&queue->drain_cond, NULL)) < 0)
+    {
+        hr = hresult_from_errno(rc);
+        pthread_cond_destroy(&queue->queue_cond);
+        goto fail_pthread_cond;
+    }
+
     if (desc->Priority == D3D12_COMMAND_QUEUE_PRIORITY_GLOBAL_REALTIME)
         FIXME("Global realtime priority is not implemented.\n");
     if (desc->Priority)
@@ -26855,6 +26863,7 @@ fail_fence_worker_start:;
 fail_swapchain_factory:
     vkd3d_private_store_destroy(&queue->private_store);
 fail_private_store:
+    pthread_cond_destroy(&queue->drain_cond);
     pthread_cond_destroy(&queue->queue_cond);
 fail_create_semaphore:
     VK_CALL(vkDestroySemaphore(device->vk_device, queue->serializing_semaphore, NULL));

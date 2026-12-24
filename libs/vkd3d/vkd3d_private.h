@@ -3953,7 +3953,10 @@ struct d3d12_command_queue
     struct d3d12_device *device;
 
     pthread_mutex_t queue_lock;
+    /* Only the submission thread waits on queue_cond, so a signal always reaches it. */
     pthread_cond_t queue_cond;
+    /* Any number of threads can wait for different drains. */
+    pthread_cond_t drain_cond;
     pthread_t submission_thread;
 
     struct d3d12_command_queue_submission *submissions;
