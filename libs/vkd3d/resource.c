@@ -4802,6 +4802,36 @@ fail:
     return hr;
 }
 
+/* Metal places a copy to a mip level of a sparse BC texture where the level would be if the sides of level 0 were the
+ * level's own, rounded up to a power of two and then doubled per level. Shaders read it where the rounded sides of
+ * level 0 put it. Where the two differ, the copy is lost or overwrites blocks of level 0.
+ * A sparse BC texture of a single block with more than one level is not resident at all, although its page is mapped.
+ * Metal bugs: this can go once they are fixed, see https://github.com/athei/mach9/issues/506. */
+static bool d3d12_reserved_compressed_texture_loses_mips(const D3D12_RESOURCE_DESC1 *desc,
+        const struct vkd3d_format *format)
+{
+    /* 0 stands for all levels, and the description still has it here. */
+    const unsigned int mip_levels = desc->MipLevels ? desc->MipLevels : max_miplevel_count(desc);
+    const unsigned int width_log2 = vkd3d_log2i_ceil(DIV_ROUND_UP(desc->Width, format->block_width));
+    const unsigned int height_log2 = vkd3d_log2i_ceil(DIV_ROUND_UP(desc->Height, format->block_height));
+    unsigned int width, height, mip_level;
+
+    if (mip_levels > 1 && !width_log2 && !height_log2)
+        return true;
+
+    for (mip_level = 1; mip_level < mip_levels; mip_level++)
+    {
+        width = DIV_ROUND_UP(desc->Width >> mip_level, format->block_width);
+        height = DIV_ROUND_UP(desc->Height >> mip_level, format->block_height);
+
+        if ((width > 1 && vkd3d_log2i_ceil(width) + mip_level != width_log2) ||
+                (height > 1 && vkd3d_log2i_ceil(height) + mip_level != height_log2))
+            return true;
+    }
+
+    return false;
+}
+
 /* Compressed formats can have sparse support without the driver being able to create every sparse image of them. */
 static bool d3d12_reserved_compressed_texture_requires_fallback(struct d3d12_device *device,
         const struct vkd3d_format *format, const D3D12_RESOURCE_DESC1 *desc,
@@ -4823,6 +4853,10 @@ static bool d3d12_reserved_compressed_texture_requires_fallback(struct d3d12_dev
     if (device->d3d12_caps.options.TiledResourcesTier < D3D12_TILED_RESOURCES_TIER_4 &&
             desc->DepthOrArraySize > 1 && desc->MipLevels > 1 &&
             vkd3d_sparse_image_may_have_mip_tail(desc, format, &shape))
+        return true;
+
+    if (device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_KOSMICKRISP &&
+            d3d12_reserved_compressed_texture_loses_mips(desc, format))
         return true;
 
     if (!num_castable_formats ||
@@ -4883,8 +4917,8 @@ HRESULT d3d12_resource_create_reserved(struct d3d12_device *device,
         if (vkd3d_format_is_compressed(format) && d3d12_reserved_compressed_texture_requires_fallback(
                 device, format, desc, num_castable_formats, castable_formats))
         {
-            FIXME("No sparse image of vk_format %d with these castable formats or layers, falling back to committed "
-                  "resource. Dimensions: width %u, height %u, level %u, layers %u. VRAM bloat expected.\n",
+            FIXME("No sparse image of vk_format %d with this size, castable formats or layers, falling back to "
+                  "committed resource. Dimensions: width %u, height %u, level %u, layers %u. VRAM bloat expected.\n",
                     format->vk_format, (unsigned int)desc->Width, desc->Height,
                     desc->MipLevels, desc->DepthOrArraySize);
 
