@@ -23963,6 +23963,13 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_CopyTileMappings(ID3D12CommandQueue 
             iface, dst_resource, dst_region_start_coordinate, src_resource,
             src_region_start_coordinate, region_size, flags);
 
+    /* A fallback sparse resource has no tile mappings to copy from or to, see UpdateTileMappings. */
+    if (!(dst_res->flags & src_res->flags & VKD3D_RESOURCE_RESERVED))
+    {
+        WARN("Ignoring CopyTileMappings call on fallback reserved resource.\n");
+        return;
+    }
+
     sub.type = VKD3D_SUBMISSION_BIND_SPARSE;
     sub.bind_sparse.mode = VKD3D_SPARSE_MEMORY_BIND_MODE_COPY;
     sub.bind_sparse.bind_count = region_size->NumTiles;
