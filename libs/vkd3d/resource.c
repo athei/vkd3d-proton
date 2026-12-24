@@ -224,9 +224,11 @@ HRESULT vkd3d_create_buffer(struct d3d12_device *device,
     buffer_info.size = desc->Width;
     vk_prepend_struct(&buffer_info, &buffer_usage);
 
-    /* This is only used by OpenExistingHeapFrom*,
-     * and external host memory is the only way for us to do CROSS_ADAPTER. */
-    if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER)
+    /* CROSS_ADAPTER is only used by OpenExistingHeapFrom*,
+     * and external host memory is the only way for us to do it.
+     * WRITE_WATCH heaps import host memory which we allocate ourselves. */
+    if ((desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER) ||
+            (heap_flags & D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH))
     {
         external_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
         external_info.pNext = NULL;
